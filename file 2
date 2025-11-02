@@ -1,0 +1,463 @@
+import numpy as np
+import pandas as pd
+import time
+from sklearn.model_selection import train_test_split
+from sklearn.decomposition import PCA
+from sklearn.datasets import fetch_openml
+
+# =======================================================
+# 1. CORE MATHEMATICAL FUNCTION (Multivariate Normal Log-PDF)
+#    - Implemented from scratch using NumPy linear algebra primitives.
+# =======================================================
+
+def logpdf_scratch(X, mean, cov):
+    """
+    Calculates the Log-Probability Density Function (Log-PDF) for a
+    Multivariate Normal distribution for multiple samples X.
+
+    Formula:
+    log(N(x | mu, Sigma)) = -D/2 * log(2pi) - 1/2 * log(|Sigma|) - 1/2 * (x - mu)T * Sigma^-1 * (x - mu)
+    """
+    num_samples, D = X.shape
+
+    # 1. Calculate inverse and log-determinant (requires linear algebra primitives)
+    try:
+        cov_inv = np.linalg.inv(cov)
+        # Clamp determinant value to prevent log(0)
+        det_cov = np.linalg.det(cov)
+        log_det_cov = np.log(det_cov + 1e-12)
+    except np.linalg.LinAlgError:
+        # Return a very low log-likelihood if the covariance matrix is singular
+        return np.full(num_samples, -1e10)
+    except ValueError:
+        # Handle log(negative) if the determinant somehow becomes negative
+        return np.full(num_samples, -1e10)
+
+    # 2. Mahalanobis Distance Term: (x - mu)T * Sigma^-1 * (x - mu)
+    X_mu = X - mean
+
+    # This matrix multiplication is equivalent to a double loop but optimized:
+    # (X_mu @ cov_inv) produces (N x D) array
+    # * X_mu performs element-wise multiplication
+    # np.sum(..., axis=1) sums up the D dimensions to get (N x 1)
+    mahalanobis = np.sum((X_mu @ cov_inv) * X_mu, axis=1)
+
+    # 3. Combine all terms
+    log_prob = -0.5 * (D * np.log(2 * np.pi) + log_det_cov + mahalanobis)
+    return log_prob
+
+
+# =======================================================
+# 2. ROC & AUC CALCULATION FROM SCRATCH
+# =======================================================
+
+def calculate_roc_from_scratch(y_true_binary, y_score):
+    """Calculates the TPR and FPR for a binary problem from scratch."""
+    sorted_indices = np.argsort(y_score)[::-1]
+    y_true_sorted = y_true_binary[sorted_indices]
+
+    # Identify indices where the score changes to define effective thresholds
+    score_diff = np.diff(y_score[sorted_indices])
+    threshold_indices = np.where(score_diff != 0)[0]
+
+    # Include start and end points
+    threshold_indices = np.concatenate(([0], threshold_indices + 1, [len(y_score)]))
+
+    P = np.sum(y_true_binary == 1) # Total Positives (TP + FN)
+    N = np.sum(y_true_binary == 0) # Total Negatives (FP + TN)
+
+    FPRs = []
+    TPRs = []
+
+    for i in threshold_indices:
+        # Data above index i is predicted 'Positive'
+        TP = np.sum(y_true_sorted[:i] == 1)
+        FP = np.sum(y_true_sorted[:i] == 0)
+
+        # Calculate Rates
+        TPR = TP / P if P > 0 else 0
+        FPR = FP / N if N > 0 else 0
+
+        TPRs.append(TPR)
+        FPRs.append(FPR)
+
+    return np.array(FPRs), np.array(TPRs)
+
+def calculate_auc_from_scratch(fprs, tprs):
+    """Calculates Area Under the Curve (AUC) using the trapezoidal rule."""
+    auc_val = 0
+    for i in range(len(fprs) - 1):
+        base = fprs[i+1] - fprs[i]
+        height = (tprs[i+1] + tprs[i]) / 2
+        auc_val += base * height
+    return auc_val
+
+# =======================================================
+# 3. Single Gaussian Classifier Functions (GCM)
+# =======================================================
+
+def TrainGaussianModel(X_train, y_train):
+    """Trains a Class-Conditional Gaussian Model (Full Covariance)"""
+    labels = np.unique(y_train)
+    means = []
+    covs = []
+
+    for label in labels:
+        class_data = X_train[np.where(y_train == label)].T
+        means.append(np.mean(class_data, axis=1))
+
+        cov_matrix = np.cov(class_data)
+        np.fill_diagonal(cov_matrix, cov_matrix.diagonal() + 1e-6)
+        covs.append(cov_matrix)
+
+    return labels, means, covs
+
+
+def TestGaussianModel_Scores(X_test, labels, means, covs):
+    """Returns predictions and log-likelihood scores."""
+    num_samples = X_test.shape[0]
+    num_classes = len(labels)
+    log_likelihoods = np.zeros((num_samples, num_classes))
+
+    for i in range(num_classes):
+        # *** USING LOGPDF_SCRATCH ***
+        log_likelihoods[:, i] = logpdf_scratch(X_test, means[i], covs[i])
+
+    best_indices = np.argmax(log_likelihoods, axis=1)
+    y_pred = np.array([labels[i] for i in best_indices])
+
+    return y_pred, log_likelihoods
+
+
+# =======================================================
+# 4. Gaussian Mixture Model (GMM) Functions (EM)
+# =======================================================
+
+# Placeholder Gaussian class to mimic scipy.stats.multivariate_normal behavior
+class ScratchGaussian:
+    def __init__(self, mean, cov):
+        self.mean = mean
+        self.cov = cov
+
+    def logpdf(self, X):
+        return logpdf_scratch(X, self.mean, self.cov)
+
+    def pdf(self, X):
+        return np.exp(self.logpdf(X.reshape(1, -1)))[0]
+
+# --- GMM Functions using ScratchGaussian ---
+
+def init(data, num_components):
+    """Initializes GMM parameters."""
+    mix_weights = np.random.uniform(0, 1, num_components)
+    mix_weights = mix_weights / np.sum(mix_weights)
+
+    mean_vec = np.mean(data, axis=1)
+    cov_mat = np.cov(data)
+    np.fill_diagonal(cov_mat, cov_mat.diagonal() + 1e-6)
+
+    gaussians = []
+    for k in range(num_components):
+        # *** USING SCRATCH GAUSSIAN ***
+        gaussians.append(ScratchGaussian(mean_vec, cov_mat))
+
+    return mix_weights, gaussians
+
+
+def compute_resp(data, mix_weights, gaussians):
+    """E-step: Computes responsibilities and log-likelihood."""
+    num_samples = data.shape[1]
+    num_components = len(mix_weights)
+    resp = np.zeros((num_samples, num_components))
+
+    # Compute responsibilities in log space
+    for k in range(num_components):
+        # *** USING SCRATCH GAUSSIAN LOGPDF ***
+        log_prob = np.log(mix_weights[k]) + gaussians[k].logpdf(data.T)
+        resp[:, k] = log_prob
+
+    # LogSumExp trick
+    max_val = np.max(resp, axis=1, keepdims=True)
+    resp = np.exp(resp - max_val)
+
+    # Normalization
+    row_sum = np.sum(resp, axis=1)
+    mask = row_sum > 1e-300
+    resp[mask, :] /= row_sum[mask, np.newaxis]
+
+    log_likelihood = np.sum(np.log(row_sum)) + np.sum(max_val)
+    return resp, log_likelihood
+
+
+def update_params(data, resp, gaussians, best_gaussians):
+    """M-step: Updates GMM parameters."""
+    dim, num_samples = data.shape
+    num_components = resp.shape[1]
+    new_weights = np.sum(resp, axis=0)
+
+    for k in range(num_components):
+        N_k = new_weights[k]
+
+        # New Mean
+        new_mean = (resp[:, k] @ data.T) / N_k
+
+        # New Covariance
+        new_cov = np.zeros((dim, dim))
+        for i in range(num_samples):
+            diff = (data[:, i] - new_mean).reshape(dim, 1)
+            new_cov += resp[i, k] * (diff @ diff.T)
+
+        new_cov /= N_k
+        np.fill_diagonal(new_cov, new_cov.diagonal() + 1e-6)
+
+        try:
+            # *** USING SCRATCH GAUSSIAN ***
+            gaussians[k] = ScratchGaussian(new_mean, new_cov)
+        except np.linalg.LinAlgError:
+            # Fall back to best covariance on numerical error
+            gaussians[k] = ScratchGaussian(new_mean, best_gaussians[k].cov)
+
+    new_weights /= num_samples
+    return new_weights, gaussians
+
+
+def train_gmm_class(data, num_components, max_iter=100):
+    """Trains a GMM for a single class."""
+    mix_weights, gaussians = init(data, num_components)
+
+    best_log_like = -np.inf
+    best_weights = mix_weights
+    best_gaussians = gaussians
+
+    for iteration in range(max_iter):
+        resp, log_like = compute_resp(data, mix_weights, gaussians)
+
+        if log_like > best_log_like:
+            best_log_like = log_like
+            best_weights = mix_weights.copy()
+            best_gaussians = gaussians.copy()
+
+        mix_weights, gaussians = update_params(data, resp, gaussians, best_gaussians)
+
+    return best_weights, best_gaussians, best_log_like
+
+
+def train_gmm_model(X_train, y_train, num_components):
+    """Trains a GMM for every class."""
+    class_ids = np.unique(y_train)
+    all_weights = []
+    all_gaussians = []
+
+    start_time = time.time()
+    for c in class_ids:
+        print(f"| GMM Training Class {c}...")
+        class_data = X_train[np.where(y_train == c)].T
+        weights, gauss_list, ll = train_gmm_class(class_data, num_components)
+
+        all_weights.append(weights)
+        all_gaussians.append(gauss_list)
+
+    print(f"\nTotal GMM training time: {time.time() - start_time:.2f} seconds")
+
+    return class_ids, all_weights, all_gaussians
+
+
+def test_gmm_model_scores(X_test, class_ids, weights_list, gauss_list):
+    """Returns predictions and likelihood scores (P(x|c))."""
+    num_samples = X_test.shape[0]
+    num_classes = len(class_ids)
+    num_components = weights_list[0].shape[0]
+
+    scores = np.zeros((num_samples, num_classes))
+
+    for i in range(num_samples):
+        for c in range(num_classes):
+            for k in range(num_components):
+                # *** USING SCRATCH GAUSSIAN PDF ***
+                scores[i, c] += weights_list[c][k] * gauss_list[c][k].pdf(X_test[i, :])
+
+    pred_indices = np.argmax(scores, axis=1)
+    predictions = np.array([class_ids[i] for i in pred_indices])
+
+    return predictions, scores
+
+
+# =======================================================
+# 5. Main Execution Block
+# =======================================================
+
+# --- Configuration ---
+NUM_PCA_COMPONENTS = 40
+NUM_GMM_COMPONENTS = 7
+
+print("--- Data Setup: MNIST Classification Comparison ---")
+# Load MNIST
+mnist = fetch_openml('mnist_784', version=1, as_frame=False, parser='auto')
+X, y = mnist.data.astype(np.float32), mnist.target.astype(np.int8)
+
+# Normalize and Split
+X = X / 255.0
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.3, random_state=42)
+
+# Reduce Dimensionality using PCA
+print(f"Applying PCA to reduce dimensions to {NUM_PCA_COMPONENTS}...")
+pca = PCA(n_components=NUM_PCA_COMPONENTS, random_state=42)
+pca.fit(X_train)
+X_train_pca = pca.transform(X_train)
+X_test_pca = pca.transform(X_test)
+
+
+# --- Model 1: Single Gaussian Classifier ---
+print("\n--- 1. Single Gaussian Model (GCM) ---")
+start_time_gauss = time.time()
+labels_gauss, means_gauss, covs_gauss = TrainGaussianModel(X_train_pca, y_train)
+y_pred_gauss, scores_gauss = TestGaussianModel_Scores(X_test_pca, labels_gauss, means_gauss, covs_gauss)
+time_gauss = time.time() - start_time_gauss
+accuracy_gauss = np.mean(y_pred_gauss == y_test)
+
+print(f"| GCM Training & Testing Time: {time_gauss:.2f} seconds")
+print(f"| GCM Classification Accuracy: {accuracy_gauss:.4f}")
+
+
+# --- Model 2: Gaussian Mixture Model Classifier ---
+print(f"\n--- 2. GMM Classifier ({NUM_GMM_COMPONENTS} components per class) ---")
+class_ids_gmm, weights_list_gmm, gauss_list_gmm = train_gmm_model(X_train_pca, y_train, NUM_GMM_COMPONENTS)
+
+start_time_gmm_test = time.time()
+y_pred_gmm, scores_gmm = test_gmm_model_scores(X_test_pca, class_ids_gmm, weights_list_gmm, gauss_list_gmm)
+time_gmm_test = time.time() - start_time_gmm_test
+accuracy_gmm = np.mean(y_pred_gmm == y_test)
+
+print(f"| GMM Testing Time: {time_gmm_test:.2f} seconds")
+print(f"| GMM Classifier Accuracy: {accuracy_gmm:.4f}")
+
+
+# --- AUC Analysis (FROM SCRATCH) ---
+
+def run_scratch_roc_analysis(y_test, scores, labels, model_name):
+    """Coordinates the scratch ROC/AUC calculation for all 10 classes."""
+    auc_results = {}
+    y_true_list = y_test.tolist()
+
+    print(f"\n--- AUC Results for {model_name} (Calculated From Scratch) ---")
+
+    for i, label in enumerate(labels):
+        # One-vs-Rest setup
+        y_true_binary = np.array([1 if t == label else 0 for t in y_true_list])
+        y_score_class = scores[:, i]
+
+        # Calculate ROC and AUC from scratch
+        fprs, tprs = calculate_roc_from_scratch(y_true_binary, y_score_class)
+        roc_auc = calculate_auc_from_scratch(fprs, tprs)
+
+        auc_results[label] = roc_auc
+        print(f"| Class {label}: AUC = {roc_auc:.4f}")
+
+    return auc_results
+
+# Run the analysis for both models
+auc_gauss = run_scratch_roc_analysis(y_test, scores_gauss, labels_gauss, 'Single Gaussian Model (GCM)')
+auc_gmm = run_scratch_roc_analysis(y_test, scores_gmm, class_ids_gmm, 'GMM Classifier')
+
+# --- Final Comparison ---
+auc_df = pd.DataFrame({'Single Gaussian AUC': auc_gauss, 'GMM Classifier AUC': auc_gmm}).T
+print("\n=============================================")
+print("  FINAL AUC COMPARISON (OvR, FROM SCRATCH)   ")
+print("=============================================")
+print(auc_df.to_string())
+print("=============================================")
+
+
+
+
+
+# ----------------- START: Add this to the end of your script -----------------
+import os
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.metrics import roc_curve, auc
+
+OUTDIR = 'results_roc'
+os.makedirs(OUTDIR, exist_ok=True)
+
+# 1) Ensure label ordering matches between models
+# Use the same 'labels' ordering for both models. We'll assume labels_gauss and class_ids_gmm contain same digits.
+# If both are numpy arrays/lists and same order, use that; otherwise sort to be safe:
+labels = np.array(labels_gauss)           # labels from Gaussian model
+gmm_labels = np.array(class_ids_gmm)      # labels from GMM
+if not np.array_equal(labels, gmm_labels):
+    # align GMM scores to labels order
+    reorder = [int(np.where(gmm_labels == l)[0]) for l in labels]
+    scores_gmm = scores_gmm[:, reorder]   # reorder GMM columns to match labels
+    gmm_labels = labels.copy()
+
+# 2) Compute class priors from training set (needed to convert p(x|c) -> p(c|x))
+priors = np.array([np.mean(y_train == int(c)) for c in labels])  # shape (10,)
+
+# 3) Convert conditional likelihoods (p(x|c)) to posterior p(c|x) for both models
+# multiply by priors then normalize across classes
+eps = 1e-12
+post_gauss = (scores_gauss * priors[np.newaxis, :])
+post_gauss = post_gauss / (post_gauss.sum(axis=1, keepdims=True) + eps)
+
+post_gmm = (scores_gmm * priors[np.newaxis, :])
+post_gmm = post_gmm / (post_gmm.sum(axis=1, keepdims=True) + eps)
+
+# Quick sanity print (first 3 samples)
+print("posterior sample (gauss) first row:", np.round(post_gauss[0,:5],4))
+print("posterior sample (gmm)  first row:", np.round(post_gmm[0,:5],4))
+
+# 4) Prepare grid for 10 ROC subplots (2 rows x 5 cols)
+n_classes = len(labels)
+ncols = 5
+nrows = 2
+fig, axes = plt.subplots(nrows, ncols, figsize=(18, 7))
+axes = axes.flatten()
+
+auc_table = []
+
+for i, c in enumerate(labels):
+    ax = axes[i]
+    y_true_binary = (y_test == int(c)).astype(int)
+
+    # ROC for Gaussian model
+    fpr_g, tpr_g, _ = roc_curve(y_true_binary, post_gauss[:, i])
+    auc_g = auc(fpr_g, tpr_g)
+
+    # ROC for GMM model
+    fpr_m, tpr_m, _ = roc_curve(y_true_binary, post_gmm[:, i])
+    auc_m = auc(fpr_m, tpr_m)
+
+    # Plot
+    ax.plot(fpr_g, tpr_g, label=f'Gaussian AUC={auc_g:.4f}', linewidth=1.8)
+    ax.plot(fpr_m, tpr_m, label=f'GMM AUC={auc_m:.4f}', linestyle='--', linewidth=1.8)
+    ax.plot([0,1],[0,1], linestyle=':', color='gray', linewidth=0.8)
+    ax.set_title(f'Class {int(c)}')
+    ax.set_xlim([0.0, 1.0])
+    ax.set_ylim([0.0, 1.02])
+    ax.set_xlabel('FPR')
+    ax.set_ylabel('TPR')
+    ax.grid(True)
+    ax.legend(loc='lower right', fontsize='small')
+
+    auc_table.append({'class': int(c), 'gauss_auc': float(auc_g), 'gmm_auc': float(auc_m)})
+
+# remove any unused subplots (if nrows*ncols > n_classes)
+for j in range(n_classes, nrows*ncols):
+    fig.delaxes(axes[j])
+
+fig.suptitle('Per-class ROC: Gaussian (solid) vs GMM (dashed)', fontsize=16)
+plt.tight_layout(rect=[0, 0.03, 1, 0.95])
+pngpath = os.path.join(OUTDIR, 'ROC_grid_Gaussian_vs_GMM.png')
+plt.savefig(pngpath, dpi=200)
+plt.close()
+print("Saved per-class ROC grid to:", pngpath)
+
+# 5) Save AUC table as CSV for the report
+import pandas as pd
+auc_df = pd.DataFrame(auc_table).sort_values('class').reset_index(drop=True)
+auc_csv = os.path.join(OUTDIR, 'per_class_auc_comparison.csv')
+auc_df.to_csv(auc_csv, index=False)
+print("Saved per-class AUCs to:", auc_csv)
+
+# ----------------- END -----------------
